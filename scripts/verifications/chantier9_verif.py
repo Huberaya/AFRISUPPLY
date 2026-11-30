@@ -200,15 +200,23 @@ try:
     print("\nD. Saisonnalité : mois de pleine activité réellement appliqués")
     st, s_avant, _ = call(API, "GET", "/forecast", TOK, rid=RID)
     ref = next(p for p in s_avant["products"] if p["predictedNeed"] > 0)
+    # L'horizon de prévision court sur 7 jours à partir de demain : en fin de mois, la plupart de
+    # ces jours tombent dans le mois SUIVANT. Le coefficient s'appliquant jour par jour, ne déclarer
+    # que le mois courant en « pleine activité » faisait échouer ce contrôle les 6 derniers jours de
+    # chaque mois (ratio ≈ 1,07 au lieu de 1,5) alors que la saisonnalité fonctionnait très bien.
+    # On déclare les deux mois couverts par l'horizon : la majoration attendue vaut alors quelle que
+    # soit la date. Rien n'est assoupli — la fenêtre 1,4–1,6 et le coefficient 1,5 sont inchangés, et
+    # la comparaison se fait toujours contre la prévision sans aucun mois de pointe.
     mois = int(iso().split("-")[1])
-    st, saved, _ = call(API, "PUT", "/settings", TOK, body={"peakMonths": [mois], "peakCoef": 1.5}, rid=RID)
-    check("réglage de saisonnalité accepté et enregistré", st == 200 and saved.get("settings", {}).get("peakMonths") == [mois],
+    pointe = [mois, mois % 12 + 1]
+    st, saved, _ = call(API, "PUT", "/settings", TOK, body={"peakMonths": pointe, "peakCoef": 1.5}, rid=RID)
+    check("réglage de saisonnalité accepté et enregistré", st == 200 and saved.get("settings", {}).get("peakMonths") == pointe,
           json.dumps(saved.get("settings", {}).get("peakMonths", []), ensure_ascii=False))
     st, s_apres, _ = call(API, "GET", "/forecast", TOK, rid=RID)
     apres_ref = next(p for p in s_apres["products"] if p["productId"] == ref["productId"])
     ratio = apres_ref["predictedNeed"] / ref["predictedNeed"] if ref["predictedNeed"] else 0
     check("le besoin du mois de pleine activité est majoré (×1,5)", 1.4 <= ratio <= 1.6, f"{ref['predictedNeed']} → {apres_ref['predictedNeed']} (×{round(ratio, 3)})")
-    check("l’API annonce le mois et le coefficient appliqués", s_apres["dataQuality"]["peakMonths"] == [mois] and s_apres["dataQuality"]["peakCoef"] == 1.5)
+    check("l’API annonce le mois et le coefficient appliqués", s_apres["dataQuality"]["peakMonths"] == pointe and s_apres["dataQuality"]["peakCoef"] == 1.5)
     call(API, "PUT", "/settings", TOK, body={"peakMonths": [], "peakCoef": 1.2}, rid=RID)
 
     # ------------------------------------------------------------------ E. relance graduée
