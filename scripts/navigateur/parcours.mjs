@@ -59,11 +59,45 @@ async function trouverNavigateur() {
 // ---------------------------------------------------------------- rapport
 const verifs = [];          // { parcours, libelle, ok, detail }
 let parcoursCourant = '';
-const parcours = (titre) => { parcoursCourant = titre; console.log(`\n${titre}`); };
+// Dernière étape atteinte, avec son horodatage. C'est ce que le garde-fou affiche quand le parcours
+// se bloque : sans elle, une exécution annulée de l'extérieur ne laissait aucune trace exploitable.
+let derniereEtape = { libelle: 'démarrage', parcours: '', quand: Date.now() };
+const etape = (libelle) => { derniereEtape = { libelle, parcours: parcoursCourant, quand: Date.now() }; };
+const parcours = (titre) => { parcoursCourant = titre; etape(titre); console.log(`\n${titre}`); };
 const verifier = (libelle, ok, detail = '') => {
   verifs.push({ parcours: parcoursCourant, libelle, ok: !!ok, detail: String(detail ?? '') });
+  etape(libelle);
   console.log(`  ${ok ? '[OK]  ' : '[ÉCHEC]'} ${libelle}${detail ? ` — ${detail}` : ''}`);
   return !!ok;
+};
+
+// Les dix-huit opérations de la mission : une opération est acquise si elle a au moins une
+// vérification, toutes réussies.
+const OPERATIONS = ['Création d’un restaurant', 'Création d’un fournisseur', 'Création d’un produit fournisseur', 'Consultation et comparaison des prix', 'Constitution d’un panier', 'Préparation d’une commande',
+  'Validation et émission d’une commande', 'Réception d’une livraison', 'Déclaration d’un écart', 'Mise à jour du stock', 'Enregistrement d’une vente', 'Vérification des alertes et prévisions',
+  'Invitation d’un collaborateur', 'Vérification des droits du collaborateur', 'Export des données', 'Déconnexion', 'Expiration et révocation de session', 'Reconnexion'];
+const bilanOperations = () => OPERATIONS.map((nom, i) => {
+  const marque = `[Op ${i + 1}]`;
+  const liees = verifs.filter((v) => v.parcours.includes(marque) || v.libelle.includes(marque));
+  return { numero: i + 1, nom, verifications: liees.length, reussies: liees.filter((v) => v.ok).length, acquise: liees.length > 0 && liees.every((v) => v.ok) };
+});
+
+/**
+ * Écrit `rapport.json`. Le format est inchangé ; un arrêt par le garde-fou y AJOUTE `interrompu`,
+ * `secondes` et `derniereEtape`. Le fichier existe alors même quand le parcours n'est pas allé au
+ * bout — auparavant, une exécution tuée de l'extérieur ne laissait aucun rapport à examiner.
+ */
+const ecrireRapport = ({ navigateur, origine, interrompu = false, secondes = 0 }) => {
+  const reussies = verifs.filter((v) => v.ok).length;
+  const cinqCents = appels.filter((a) => a.statut >= 500);
+  writeFileSync(path.join(SORTIE, 'rapport.json'), JSON.stringify({
+    quand: new Date().toISOString(), site: WEB, navigateur, origineNavigateur: origine,
+    reussies, total: verifs.length, operations: bilanOperations(),
+    appelsApi: appels.length, appels5xx: cinqCents,
+    ...(interrompu ? { interrompu: true, secondes, derniereEtape } : {}),
+    verifications: verifs,
+  }, null, 2));
+  return { reussies, ko: verifs.length - reussies, cinqCents };
 };
 
 // ---------------------------------------------------------------- surveillance de la page
@@ -215,7 +249,7 @@ async function apiDirecte(methode, chemin, { corps, jeton, restaurant } = {}) {
 const courriels = (adresse) => (existsSync(BOITE)
   ? readdirSync(BOITE).filter((f) => f.endsWith('.txt')).sort().reverse().map((f) => readFileSync(path.join(BOITE, f), 'utf8')).filter((t) => t.startsWith(`To: ${adresse}`))
   : []);
-const aller = async (page, p) => { await page.goto(`${WEB}${p}`, { waitUntil: 'domcontentloaded', timeout: 30_000 }); await repos(page); };
+const aller = async (page, p) => { etape(`ouvrir ${p}`); await page.goto(`${WEB}${p}`, { waitUntil: 'domcontentloaded', timeout: 30_000 }); await repos(page); };
 
 /** Une page s'affiche correctement : bon chemin, contenu présent, aucune erreur de page ni d'API, aucun écran d'erreur. */
 async function pageSaine(page, libelle, { contient, cheminAttendu, nom } = {}) {
@@ -245,6 +279,29 @@ async function main() {
   page.setDefaultTimeout(20_000);
   if (CONTOURNEMENT) await page.setExtraHTTPHeaders({ 'x-vercel-protection-bypass': CONTOURNEMENT, 'x-vercel-set-bypass-cookie': 'true' });
   surveiller(page);
+
+  // ------------------------------------------------------------- garde-fou
+  // Chaque attente de ce script est bornée (20 à 30 s), mais un blocage côté navigateur — lancement
+  // qui ne rend pas la main, protocole muet — n'est couvert par aucune d'elles. En intégration
+  // continue, la tâche était alors annulée au bout de 20 minutes sans laisser de journal
+  // exploitable : on ne savait pas où le parcours s'était arrêté, et il fallait relancer à l'aveugle.
+  // Le garde-fou borne la durée totale, dit où l'on en est, écrit le rapport partiel et tue le
+  // navigateur. Il ne modifie aucune vérification : un parcours sain passe exactement comme avant,
+  // un parcours bloqué échoue vite en nommant la dernière étape atteinte.
+  const DELAI_MS = Number(process.env.AFS_NAV_DELAI_MS ?? 900_000);   // 15 min, sous le délai de la tâche
+  const depart = Date.now();
+  const gardeFou = setTimeout(() => {
+    const secondes = Math.round((Date.now() - depart) / 1000);
+    const muet = Math.round((Date.now() - derniereEtape.quand) / 1000);
+    console.error(`\n🛑 Garde-fou : ${secondes} s de parcours, aucune étape nouvelle depuis ${muet} s (limite ${Math.round(DELAI_MS / 1000)} s).`);
+    console.error(`   dernière étape : ${derniereEtape.parcours ? `${derniereEtape.parcours} → ` : ''}${derniereEtape.libelle}`);
+    console.error(`   vérifications  : ${verifs.filter((v) => v.ok).length}/${verifs.length} réussies`);
+    try { console.error(`   page courante  : ${page.url()}`); } catch { console.error('   page courante  : illisible (le navigateur ne répond plus)'); }
+    try { ecrireRapport({ navigateur: version, origine: nav.origine, interrompu: true, secondes }); } catch { /* le rapport reste facultatif */ }
+    try { browser.process()?.kill('SIGKILL'); } catch { /* déjà parti */ }
+    process.exit(3);
+  }, DELAI_MS);
+  gardeFou.unref?.();   // ne retient pas le processus : les sorties normales font déjà process.exit
 
   try {
     // ------------------------------------------------------------ 1
@@ -814,24 +871,15 @@ async function main() {
     await browser.close();
   }
 
+  clearTimeout(gardeFou);
   // ---------------------------------------------------------------- bilan
-  const ok = verifs.filter((v) => v.ok).length; const ko = verifs.length - ok;
-  const cinqCents = appels.filter((a) => a.statut >= 500);
+  const { reussies: ok, ko, cinqCents } = ecrireRapport({ navigateur: version, origine: nav.origine });
   console.log(`\nAppels à l’API vus par le navigateur : ${appels.length} (dont ${cinqCents.length} en erreur 5xx)`);
-  // Les dix-huit opérations de la mission : une opération est acquise si elle a au moins une vérification, toutes réussies.
-  const OPERATIONS = ['Création d’un restaurant', 'Création d’un fournisseur', 'Création d’un produit fournisseur', 'Consultation et comparaison des prix', 'Constitution d’un panier', 'Préparation d’une commande',
-    'Validation et émission d’une commande', 'Réception d’une livraison', 'Déclaration d’un écart', 'Mise à jour du stock', 'Enregistrement d’une vente', 'Vérification des alertes et prévisions',
-    'Invitation d’un collaborateur', 'Vérification des droits du collaborateur', 'Export des données', 'Déconnexion', 'Expiration et révocation de session', 'Reconnexion'];
-  const operations = OPERATIONS.map((nom, i) => {
-    const marque = `[Op ${i + 1}]`;
-    const liees = verifs.filter((v) => v.parcours.includes(marque) || v.libelle.includes(marque));
-    return { numero: i + 1, nom, verifications: liees.length, reussies: liees.filter((v) => v.ok).length, acquise: liees.length > 0 && liees.every((v) => v.ok) };
-  });
+  const operations = bilanOperations();
   console.log('\nOpérations de la mission :');
   for (const o of operations) console.log(`  ${o.acquise ? '[OK]  ' : o.verifications ? '[ÉCHEC]' : '[NON FAIT]'} ${String(o.numero).padStart(2)}. ${o.nom} — ${o.reussies}/${o.verifications}`);
   console.log(`OPÉRATIONS : ${operations.filter((o) => o.acquise).length}/18 rejouées avec succès`);
   console.log(`BILAN NAVIGATEUR : ${ok}/${verifs.length} vérifications réussies${ko ? ` — ${ko} en échec` : ''}`);
-  writeFileSync(path.join(SORTIE, 'rapport.json'), JSON.stringify({ quand: new Date().toISOString(), site: WEB, navigateur: version, origineNavigateur: nav.origine, reussies: ok, total: verifs.length, operations, appelsApi: appels.length, appels5xx: cinqCents, verifications: verifs }, null, 2));
   process.exit(ko ? 1 : 0);
 }
 
