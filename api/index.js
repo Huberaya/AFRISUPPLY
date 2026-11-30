@@ -3180,15 +3180,21 @@ import { SignJWT, jwtVerify } from "jose";
 import bcrypt2 from "bcryptjs";
 import { getCookie } from "hono/cookie";
 import { eq as eq4, and as and3 } from "drizzle-orm";
-function sessionSecret() {
+function secretValue() {
   const raw = process.env.JWT_SECRET?.trim() ?? "";
   if (isProd()) {
     const problem = jwtSecretProblem(raw);
     if (problem) throw new UnsafeConfigError(problem);
   }
-  const effective = raw || DEV_FALLBACK_SECRET;
+  return raw || DEV_FALLBACK_SECRET;
+}
+function sessionSecret() {
+  const effective = secretValue();
   if (!cachedSecret || cachedSecret.raw !== effective) cachedSecret = { raw: effective, bytes: new TextEncoder().encode(effective) };
   return cachedSecret.bytes;
+}
+function signingKey(purpose) {
+  return new TextEncoder().encode(`${purpose}:${secretValue()}`);
 }
 function tokenTtlSeconds(ttl = TOKEN_TTL) {
   const m = /^(\d+)\s*([smhd])?$/.exec(ttl.trim());
@@ -11077,7 +11083,7 @@ import { Hono as Hono10 } from "hono";
 import { z as z10 } from "zod";
 import { and as and24, desc as desc11, eq as eq27, ilike as ilike2, or as or5, sql as sql22 } from "drizzle-orm";
 import { SignJWT as SignJWT2, jwtVerify as jwtVerify2 } from "jose";
-var inviteSecret = () => new TextEncoder().encode(`invite:${process.env.JWT_SECRET ?? "dev-secret-change-me-in-production"}`);
+var inviteSecret = () => signingKey("invite");
 async function signVendorInvite(v) {
   return new SignJWT2(v).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("30d").sign(inviteSecret());
 }
@@ -11085,7 +11091,8 @@ async function readVendorInvite(token) {
   try {
     const { payload } = await jwtVerify2(token, inviteSecret());
     return payload;
-  } catch {
+  } catch (e) {
+    if (e instanceof UnsafeConfigError) throw e;
     return null;
   }
 }

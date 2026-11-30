@@ -18,23 +18,40 @@ export class UnsafeConfigError extends Error {
   constructor(message: string) { super(message); this.name = 'UnsafeConfigError'; }
 }
 
-let cachedSecret: { raw: string; bytes: Uint8Array } | null = null;
 /**
- * Clé de signature des sessions.
+ * Valeur du secret de signature, validée.
  * Chantier P0.2 : en production il n'existe AUCUNE valeur de repli. Avant, un `JWT_SECRET` absent
- * faisait signer les sessions avec une chaîne publique (présente dans le dépôt) : n'importe qui
- * pouvait alors fabriquer une session pour n'importe quel compte. Sans secret sûr, on refuse de
- * signer comme de vérifier.
+ * faisait signer avec une chaîne publique (présente dans le dépôt) : n'importe qui pouvait alors
+ * fabriquer un jeton accepté par l'API. Sans secret sûr, on refuse de signer comme de vérifier.
+ *
+ * Toute clé de signature du projet passe par ici : c'est ce qui garantit qu'aucun module ne
+ * réintroduise son propre repli codé en dur (ce fut le cas des invitations fournisseur).
  */
-function sessionSecret(): Uint8Array {
+function secretValue(): string {
   const raw = process.env.JWT_SECRET?.trim() ?? '';
   if (isProd()) {
     const problem = jwtSecretProblem(raw);
     if (problem) throw new UnsafeConfigError(problem);
   }
-  const effective = raw || DEV_FALLBACK_SECRET;
+  return raw || DEV_FALLBACK_SECRET;
+}
+
+let cachedSecret: { raw: string; bytes: Uint8Array } | null = null;
+/** Clé de signature des sessions. */
+function sessionSecret(): Uint8Array {
+  const effective = secretValue();
   if (!cachedSecret || cachedSecret.raw !== effective) cachedSecret = { raw: effective, bytes: new TextEncoder().encode(effective) };
   return cachedSecret.bytes;
+}
+
+/**
+ * Clé de signature dérivée, pour les jetons qui ne sont pas des sessions (invitation fournisseur…).
+ * Même discipline que `sessionSecret` : en production, un secret absent ou faible lève
+ * `UnsafeConfigError` au lieu de signer avec une valeur connue. Un `purpose` distinct isole les
+ * usages entre eux : un jeton d'invitation n'est jamais accepté comme session, ni l'inverse.
+ */
+export function signingKey(purpose: string): Uint8Array {
+  return new TextEncoder().encode(`${purpose}:${secretValue()}`);
 }
 
 // Chantier 2 (audit) : durée de session réduite (30 j → 7 j par défaut) et révocable (voir `tokenVersion`).

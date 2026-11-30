@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import { getDb, prospects } from '@afrisupply/db';
-import { requireAuth, isPlatformAdmin, type Env } from '../lib/auth.js';
+import { requireAuth, isPlatformAdmin, signingKey, UnsafeConfigError, type Env } from '../lib/auth.js';
 import { audit } from '../lib/ops.js';
 import { SignJWT, jwtVerify } from 'jose';
 import { sendMail } from '../lib/mailer.js';
@@ -11,10 +11,22 @@ import { APP_URL } from '../jobs/daily.js';
 import { h, brut, nl2br, esc } from '../lib/html.js';
 
 // ---- Chantier 14 : invitation fournisseur pré-remplie (lien signé 30 jours) ----
-const inviteSecret = () => new TextEncoder().encode(`invite:${process.env.JWT_SECRET ?? 'dev-secret-change-me-in-production'}`);
+// La clé vient de `signingKey` (lib/auth) : en production, un `JWT_SECRET` absent ou faible fait
+// refuser la signature comme la vérification. Ce module avait auparavant son propre repli codé en
+// dur ; comme cette route est publique, un jeton forgé avec la chaîne publique présente dans le
+// dépôt suffisait alors à lire le nom, la ville, le téléphone et l'adresse e-mail d'un prospect.
+const inviteSecret = () => signingKey('invite');
 export type VendorInvite = { pid: string; name: string; city: string | null; phone: string | null; email: string | null; contactName: string | null };
 export async function signVendorInvite(v: VendorInvite) { return new SignJWT(v).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('30d').sign(inviteSecret()); }
-export async function readVendorInvite(token: string): Promise<VendorInvite | null> { try { const { payload } = await jwtVerify(token, inviteSecret()); return payload as unknown as VendorInvite; } catch { return null; } }
+export async function readVendorInvite(token: string): Promise<VendorInvite | null> {
+  try { const { payload } = await jwtVerify(token, inviteSecret()); return payload as unknown as VendorInvite; }
+  catch (e) {
+    // Un jeton inconnu, altéré ou expiré vaut « invitation invalide ». Une configuration non sûre,
+    // elle, doit se voir : la faire passer pour un jeton invalide cacherait la panne.
+    if (e instanceof UnsafeConfigError) throw e;
+    return null;
+  }
+}
 export const prospectPublicRoutes = new Hono<Env>();
 prospectPublicRoutes.get('/public/vendor-invite/:token', async (c) => {
   const inv = await readVendorInvite(c.req.param('token')); if (!inv) return c.json({ error: 'Invitation invalide ou expirée' }, 404);
